@@ -6,6 +6,8 @@
 #include <mutex>
 #include <algorithm>
 #include <utility>
+#include <unordered_map>
+#include <cstdlib>
 
 // Function to parse command line arguments
 bool parseArgs(
@@ -276,10 +278,187 @@ bool readTPCHData(
 
 
 // Function to execute TPCH Query 5 using multithreading
-bool executeQuery5(const std::string& r_name, const std::string& start_date, const std::string& end_date, int num_threads, const std::vector<std::map<std::string, std::string>>& customer_data, const std::vector<std::map<std::string, std::string>>& orders_data, const std::vector<std::map<std::string, std::string>>& lineitem_data, const std::vector<std::map<std::string, std::string>>& supplier_data, const std::vector<std::map<std::string, std::string>>& nation_data, const std::vector<std::map<std::string, std::string>>& region_data, std::map<std::string, double>& results) {
-    // TODO: Implement TPCH Query 5 using multithreading
-    return false;
+bool executeQuery5(
+    const std::string& r_name,
+    const std::string& start_date,
+    const std::string& end_date,
+    int num_threads,
+    const std::vector<std::map<std::string, std::string>>& customer_data,
+    const std::vector<std::map<std::string, std::string>>& orders_data,
+    const std::vector<std::map<std::string, std::string>>& lineitem_data,
+    const std::vector<std::map<std::string, std::string>>& supplier_data,
+    const std::vector<std::map<std::string, std::string>>& nation_data,
+    const std::vector<std::map<std::string, std::string>>& region_data,
+    std::map<std::string, double>& results
+) {
+    results.clear();
+
+    if (num_threads <= 0)
+        return false;
+
+    // 1. Find the requested region.
+    std::string targetRegionKey;
+    bool regionFound = false;
+
+    for (const auto& region : region_data) {
+        if (region.at("r_name") == r_name) {
+            targetRegionKey = region.at("r_regionkey");
+            regionFound = true;
+            break;
+        }
+    }
+
+    if (!regionFound)
+        return true;
+
+    // 2. Get nation keys and names belonging to the region.
+    std::unordered_map<std::string, std::string> nationNames;
+
+    for (const auto& nation : nation_data) {
+        if (nation.at("n_regionkey") == targetRegionKey) {
+            nationNames[nation.at("n_nationkey")] =
+                nation.at("n_name");
+        }
+    }
+
+    if (nationNames.empty())
+        return true;
+
+    // 3. Build customer -> nation hash index.
+    std::unordered_map<std::string, std::string> customerNation;
+    customerNation.reserve(customer_data.size() / 5 + 1);
+
+    for (const auto& customer : customer_data) {
+        const std::string& nationKey = customer.at("c_nationkey");
+
+        if (nationNames.find(nationKey) != nationNames.end()) {
+            customerNation[customer.at("c_custkey")] = nationKey;
+        }
+    }
+
+    // 4. Build supplier -> nation hash index.
+    std::unordered_map<std::string, std::string> supplierNation;
+    supplierNation.reserve(supplier_data.size() / 5 + 1);
+
+    for (const auto& supplier : supplier_data) {
+        const std::string& nationKey = supplier.at("s_nationkey");
+
+        if (nationNames.find(nationKey) != nationNames.end()) {
+            supplierNation[supplier.at("s_suppkey")] = nationKey;
+        }
+    }
+
+    // 5. Select orders within the date range
+    //    whose customers belong to the requested region.
+    std::unordered_map<std::string, std::string> eligibleOrders;
+    eligibleOrders.reserve(orders_data.size() / 10 + 1);
+
+    for (const auto& order : orders_data) {
+        const std::string& orderDate = order.at("o_orderdate");
+
+        if (orderDate < start_date || orderDate >= end_date)
+            continue;
+
+        auto customerIt =
+            customerNation.find(order.at("o_custkey"));
+
+        if (customerIt == customerNation.end())
+            continue;
+
+        eligibleOrders[order.at("o_orderkey")] =
+            customerIt->second;
+    }
+
+    if (eligibleOrders.empty() || supplierNation.empty())
+        return true;
+
+    // 6. Parallel lineitem processing.
+    const size_t threadCount = std::min(
+        static_cast<size_t>(num_threads),
+        lineitem_data.size()
+    );
+
+    if (threadCount == 0)
+        return true;
+
+    // Every thread maintains its own revenue map.
+    std::vector<std::unordered_map<std::string, double>>
+        threadRevenue(threadCount);
+
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+
+    for (size_t t = 0; t < threadCount; ++t) {
+        const size_t start =
+            lineitem_data.size() * t / threadCount;
+
+        const size_t end =
+            lineitem_data.size() * (t + 1) / threadCount;
+
+        workers.emplace_back([&, t, start, end]() {
+            auto& localRevenue = threadRevenue[t];
+
+            for (size_t i = start; i < end; ++i) {
+                const auto& item = lineitem_data[i];
+
+                // Join lineitem -> eligible orders.
+                auto orderIt =
+                    eligibleOrders.find(item.at("l_orderkey"));
+
+                if (orderIt == eligibleOrders.end())
+                    continue;
+
+                // Join lineitem -> supplier.
+                auto supplierIt =
+                    supplierNation.find(item.at("l_suppkey"));
+
+                if (supplierIt == supplierNation.end())
+                    continue;
+
+                // Customer and supplier must belong to
+                // the same nation.
+                if (orderIt->second != supplierIt->second)
+                    continue;
+
+                // Get nation name.
+                auto nationIt =
+                    nationNames.find(orderIt->second);
+
+                if (nationIt == nationNames.end())
+                    continue;
+
+                // Calculate discounted revenue.
+                const double price = std::strtod(
+                    item.at("l_extendedprice").c_str(), nullptr
+                );
+
+                const double discount = std::strtod(
+                    item.at("l_discount").c_str(), nullptr
+                );
+
+                const double revenue =
+                    price * (1.0 - discount);
+
+                localRevenue[nationIt->second] += revenue;
+            }
+        });
+    }
+
+    // Wait for all workers to finish.
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    // 7. Merge thread-local results.
+    for (const auto& localRevenue : threadRevenue) {
+        for (const auto& entry : localRevenue) {
+            results[entry.first] += entry.second;
+        }
+    }
+
+    return true;
 }
+
 
 // Function to output results to the specified path
 bool outputResults(const std::string& result_path, const std::map<std::string, double>& results) {
