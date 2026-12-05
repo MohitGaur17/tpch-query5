@@ -13,7 +13,7 @@
 
 int main(int argc, char* argv[]) {
     std::string r_name, start_date, end_date, table_path, result_path;
-    int num_threads;
+    int num_threads = 0;
 
     if (!parseArgs(argc, argv, r_name, start_date, end_date, num_threads, table_path, result_path)) {
         std::cerr << "Failed to parse command line arguments." << std::endl;
