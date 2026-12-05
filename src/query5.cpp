@@ -6,12 +6,85 @@
 #include <mutex>
 #include <algorithm>
 
-// Function to parse command line arguments
-bool parseArgs(int argc, char* argv[], std::string& r_name, std::string& start_date, std::string& end_date, int& num_threads, std::string& table_path, std::string& result_path) {
-    // TODO: Implement command line argument parsing
-    // Example: --r_name ASIA --start_date 1994-01-01 --end_date 1995-01-01 --threads 4 --table_path /path/to/tables --result_path /path/to/results
-    return false;
+
+bool parseArgs(
+    int argc, char* argv[],
+    std::string& r_name,
+    std::string& start_date,
+    std::string& end_date,
+    int& num_threads,
+    std::string& table_path,
+    std::string& result_path
+) {
+    if ((argc - 1) % 2 != 0) {
+        std::cerr << "Error: Arguments must be key-value pairs.\n";
+        return false;
+    }
+
+    for (int i = 1; i < argc; i += 2) {
+        std::string option = argv[i];
+        std::string value = argv[i + 1];
+
+        if (option == "--r_name")
+            r_name = value;
+        else if (option == "--start_date")
+            start_date = value;
+        else if (option == "--end_date")
+            end_date = value;
+        else if (option == "--threads") {
+            try {
+                std::size_t pos;
+                num_threads = std::stoi(value, &pos);
+
+                if (pos != value.size() || num_threads <= 0)
+                    return false;
+            }
+            catch (...) {
+                std::cerr << "Error: Invalid thread count.\n";
+                return false;
+            }
+        }
+        else if (option == "--table_path")
+            table_path = value;
+        else if (option == "--result_path")
+            result_path = value;
+        else {
+            std::cerr << "Error: Unknown argument: "
+                      << option << '\n';
+            return false;
+        }
+    }
+
+    if (r_name.empty() || start_date.empty() ||
+        end_date.empty() || table_path.empty() ||
+        result_path.empty() || num_threads <= 0) {
+        std::cerr << "Error: Missing required arguments.\n";
+        return false;
+    }
+
+    auto validDate = [](const std::string& date) {
+        if (date.size() != 10 ||
+            date[4] != '-' || date[7] != '-')
+            return false;
+
+        for (int i = 0; i < 10; i++) {
+            if (i != 4 && i != 7 &&
+                (date[i] < '0' || date[i] > '9'))
+                return false;
+        }
+        return true;
+    };
+
+    if (!validDate(start_date) ||
+        !validDate(end_date) ||
+        start_date >= end_date) {
+        std::cerr << "Error: Invalid date range.\n";
+        return false;
+    }
+
+    return true;
 }
+
 
 // Function to read TPCH data from the specified paths
 bool readTPCHData(const std::string& table_path, std::vector<std::map<std::string, std::string>>& customer_data, std::vector<std::map<std::string, std::string>>& orders_data, std::vector<std::map<std::string, std::string>>& lineitem_data, std::vector<std::map<std::string, std::string>>& supplier_data, std::vector<std::map<std::string, std::string>>& nation_data, std::vector<std::map<std::string, std::string>>& region_data) {
