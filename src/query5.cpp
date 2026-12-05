@@ -1,18 +1,202 @@
+
 #include "query5.hpp"
+
 #include <iostream>
 #include <fstream>
-#include <sstream>
-#include <thread>
-#include <mutex>
 #include <algorithm>
-#include <utility>
+#include <thread>
 #include <unordered_map>
-#include <cstdlib>
+#include <vector>
+#include <string>
 #include <iomanip>
+#include <cstdlib>
+#include <cerrno>
+#include <climits>
+#include <utility>
 
-// Function to parse command line arguments
+// ---------------------------------------------------------
+// Helper functions
+// ---------------------------------------------------------
+
+static std::string getTableFilePath(
+    const std::string& table_path,
+    const std::string& filename
+) {
+    if (!table_path.empty() &&
+        (table_path.back() == '/' || table_path.back() == '\\')) {
+        return table_path + filename;
+    }
+
+    return table_path + "/" + filename;
+}
+
+static bool parseInt(const std::string& text, int& value) {
+    char* end = NULL;
+    errno = 0;
+
+    long parsed = std::strtol(text.c_str(), &end, 10);
+
+    if (errno == ERANGE ||
+        end == text.c_str() ||
+        *end != '\0' ||
+        parsed < INT_MIN ||
+        parsed > INT_MAX) {
+        return false;
+    }
+
+    value = static_cast<int>(parsed);
+    return true;
+}
+
+static bool parseDouble(const std::string& text, double& value) {
+    char* end = NULL;
+    errno = 0;
+
+    double parsed = std::strtod(text.c_str(), &end);
+
+    if (errno == ERANGE ||
+        end == text.c_str() ||
+        *end != '\0') {
+        return false;
+    }
+
+    value = parsed;
+    return true;
+}
+
+static bool validDate(const std::string& date) {
+    if (date.size() != 10 ||
+        date[4] != '-' ||
+        date[7] != '-') {
+        return false;
+    }
+
+    for (size_t i = 0; i < date.size(); ++i) {
+        if (i != 4 && i != 7 &&
+            (date[i] < '0' || date[i] > '9')) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Extract selected fields from a pipe-delimited TPC-H row.
+// Column indices must be in ascending order.
+static bool extractColumns(
+    const std::string& line,
+    const std::vector<size_t>& column_indices,
+    std::vector<std::string>& values
+) {
+    values.clear();
+    values.resize(column_indices.size());
+
+    size_t field_index = 0;
+    size_t selected_index = 0;
+    size_t start = 0;
+
+    while (start <= line.size() &&
+           selected_index < column_indices.size()) {
+
+        size_t end = line.find('|', start);
+
+        if (end == std::string::npos)
+            end = line.size();
+
+        if (field_index == column_indices[selected_index]) {
+            values[selected_index] =
+                line.substr(start, end - start);
+
+            ++selected_index;
+        }
+
+        if (end == line.size())
+            break;
+
+        start = end + 1;
+        ++field_index;
+    }
+
+    return selected_index == column_indices.size();
+}
+
+// Generic typed table loader.
+template <typename Row, typename Parser>
+static bool loadTPCHTable(
+    const std::string& table_path,
+    const std::string& filename,
+    const std::vector<size_t>& column_indices,
+    size_t estimated_row_length,
+    std::vector<Row>& data,
+    Parser parser
+) {
+    const std::string filepath =
+        getTableFilePath(table_path, filename);
+
+    std::ifstream file(filepath.c_str());
+
+    if (!file.is_open()) {
+        std::cerr << "Error: Cannot open " << filepath << '\n';
+        return false;
+    }
+
+    // Estimate capacity from file size to reduce vector reallocations.
+    file.seekg(0, std::ios::end);
+    std::streamoff file_size = file.tellg();
+    file.seekg(0, std::ios::beg);
+
+    if (file_size > 0 && estimated_row_length > 0) {
+        size_t estimated_rows =
+            static_cast<size_t>(file_size) / estimated_row_length + 1;
+
+        data.reserve(estimated_rows);
+    }
+
+    std::string line;
+    std::vector<std::string> fields;
+    size_t row_number = 0;
+
+    while (std::getline(file, line)) {
+        if (line.empty())
+            continue;
+
+        ++row_number;
+
+        if (!extractColumns(line, column_indices, fields)) {
+            std::cerr << "Invalid row " << row_number
+                      << " in " << filename << '\n';
+            return false;
+        }
+
+        Row row = {};
+
+        if (!parser(fields, row)) {
+            std::cerr << "Invalid data in row " << row_number
+                      << " of " << filename << '\n';
+            return false;
+        }
+
+        data.push_back(std::move(row));
+    }
+
+    if (file.bad()) {
+        std::cerr << "Error while reading " << filename << '\n';
+        return false;
+    }
+
+    std::cout << "Loaded " << data.size()
+              << " rows from " << filename << '\n';
+
+    return true;
+}
+
+// ---------------------------------------------------------
+// 1. Command-line argument parsing
+// ---------------------------------------------------------
+
 bool parseArgs(
-    int argc, char* argv[],
+    int argc,
+    char* argv[],
     std::string& r_name,
     std::string& start_date,
     std::string& end_date,
@@ -36,14 +220,7 @@ bool parseArgs(
         else if (option == "--end_date")
             end_date = value;
         else if (option == "--threads") {
-            try {
-                std::size_t pos;
-                num_threads = std::stoi(value, &pos);
-
-                if (pos != value.size() || num_threads <= 0)
-                    return false;
-            }
-            catch (...) {
+            if (!parseInt(value, num_threads) || num_threads <= 0) {
                 std::cerr << "Error: Invalid thread count.\n";
                 return false;
             }
@@ -59,29 +236,21 @@ bool parseArgs(
         }
     }
 
-    if (r_name.empty() || start_date.empty() ||
-        end_date.empty() || table_path.empty() ||
-        result_path.empty() || num_threads <= 0) {
+    if (r_name.empty() ||
+        start_date.empty() ||
+        end_date.empty() ||
+        table_path.empty() ||
+        result_path.empty() ||
+        num_threads <= 0) {
+
         std::cerr << "Error: Missing required arguments.\n";
         return false;
     }
 
-    auto validDate = [](const std::string& date) {
-        if (date.size() != 10 ||
-            date[4] != '-' || date[7] != '-')
-            return false;
-
-        for (int i = 0; i < 10; i++) {
-            if (i != 4 && i != 7 &&
-                (date[i] < '0' || date[i] > '9'))
-                return false;
-        }
-        return true;
-    };
-
     if (!validDate(start_date) ||
         !validDate(end_date) ||
         start_date >= end_date) {
+
         std::cerr << "Error: Invalid date range.\n";
         return false;
     }
@@ -89,127 +258,18 @@ bool parseArgs(
     return true;
 }
 
-// Construct the complete table file path.
-static std::string getTableFilePath(
-    const std::string& table_path,
-    const std::string& filename
-) {
-    if (!table_path.empty() &&
-        (table_path.back() == '/' || table_path.back() == '\\')) {
-        return table_path + filename;
-    }
-
-    return table_path + "/" + filename;
-}
-
-// Extract only the required columns from a pipe-delimited row.
-static bool extractColumns(
-    const std::string& line,
-    const std::vector<size_t>& column_indices,
-    std::vector<std::string>& values
-) {
-    values.clear();
-    values.resize(column_indices.size());
-
-    size_t field_index = 0;
-    size_t selected_index = 0;
-    size_t start = 0;
-
-    while (start <= line.size()) {
-        size_t end = line.find('|', start);
-
-        if (end == std::string::npos)
-            end = line.size();
-
-        if (selected_index < column_indices.size() &&
-            field_index == column_indices[selected_index]) {
-
-            values[selected_index] =
-                line.substr(start, end - start);
-
-            ++selected_index;
-        }
-
-        if (selected_index == column_indices.size())
-            return true;
-
-        if (end == line.size())
-            break;
-
-        start = end + 1;
-        ++field_index;
-    }
-
-    return false;
-}
-
-// Generic loader for a TPC-H table.
-static bool loadTPCHTable(
-    const std::string& table_path,
-    const std::string& filename,
-    const std::vector<size_t>& column_indices,
-    const std::vector<std::string>& column_names,
-    std::vector<std::map<std::string, std::string>>& data
-) {
-    if (column_indices.size() != column_names.size())
-        return false;
-
-    std::string filepath =
-        getTableFilePath(table_path, filename);
-
-    std::ifstream file(filepath.c_str());
-
-    if (!file.is_open()) {
-        std::cerr << "Error: Cannot open " << filepath << '\n';
-        return false;
-    }
-
-    std::string line;
-    std::vector<std::string> values;
-    size_t row_number = 0;
-
-    while (std::getline(file, line)) {
-        if (line.empty())
-            continue;
-
-        ++row_number;
-
-        if (!extractColumns(line, column_indices, values)) {
-            std::cerr << "Error: Invalid row " << row_number
-                      << " in " << filename << '\n';
-            return false;
-        }
-
-        std::map<std::string, std::string> row;
-
-        for (size_t i = 0; i < column_names.size(); ++i) {
-            row[column_names[i]] = values[i];
-        }
-
-        data.push_back(std::move(row));
-    }
-
-    if (file.bad()) {
-        std::cerr << "Error while reading " << filename << '\n';
-        return false;
-    }
-
-    std::cout << "Loaded " << row_number
-              << " rows from " << filename << '\n';
-
-    return true;
-}
-
-// Function to read TPCH data from the specified paths
+// ---------------------------------------------------------
+// 2. Typed TPC-H data loading
+// ---------------------------------------------------------
 
 bool readTPCHData(
     const std::string& table_path,
-    std::vector<std::map<std::string, std::string>>& customer_data,
-    std::vector<std::map<std::string, std::string>>& orders_data,
-    std::vector<std::map<std::string, std::string>>& lineitem_data,
-    std::vector<std::map<std::string, std::string>>& supplier_data,
-    std::vector<std::map<std::string, std::string>>& nation_data,
-    std::vector<std::map<std::string, std::string>>& region_data
+    std::vector<Customer>& customer_data,
+    std::vector<OrderRecord>& orders_data,
+    std::vector<LineItem>& lineitem_data,
+    std::vector<Supplier>& supplier_data,
+    std::vector<Nation>& nation_data,
+    std::vector<Region>& region_data
 ) {
     customer_data.clear();
     orders_data.clear();
@@ -220,47 +280,66 @@ bool readTPCHData(
 
     bool success = true;
 
-    success = success && loadTPCHTable(
+    success = success && loadTPCHTable<Customer>(
         table_path, "customer.tbl",
-        {0, 3},
-        {"c_custkey", "c_nationkey"},
-        customer_data
+        {0, 3}, 150, customer_data,
+        [](const std::vector<std::string>& f, Customer& row) {
+            return parseInt(f[0], row.custkey) &&
+                   parseInt(f[1], row.nationkey);
+        }
     );
 
-    success = success && loadTPCHTable(
+    success = success && loadTPCHTable<OrderRecord>(
         table_path, "orders.tbl",
-        {0, 1, 4},
-        {"o_orderkey", "o_custkey", "o_orderdate"},
-        orders_data
+        {0, 1, 4}, 110, orders_data,
+        [](const std::vector<std::string>& f, OrderRecord& row) {
+            if (!parseInt(f[0], row.orderkey) ||
+                !parseInt(f[1], row.custkey)) {
+                return false;
+            }
+
+            row.orderdate = f[2];
+            return validDate(row.orderdate);
+        }
     );
 
-    success = success && loadTPCHTable(
+    success = success && loadTPCHTable<LineItem>(
         table_path, "lineitem.tbl",
-        {0, 2, 5, 6},
-        {"l_orderkey", "l_suppkey",
-         "l_extendedprice", "l_discount"},
-        lineitem_data
+        {0, 2, 5, 6}, 140, lineitem_data,
+        [](const std::vector<std::string>& f, LineItem& row) {
+            return parseInt(f[0], row.orderkey) &&
+                   parseInt(f[1], row.suppkey) &&
+                   parseDouble(f[2], row.extendedprice) &&
+                   parseDouble(f[3], row.discount);
+        }
     );
 
-    success = success && loadTPCHTable(
+    success = success && loadTPCHTable<Supplier>(
         table_path, "supplier.tbl",
-        {0, 3},
-        {"s_suppkey", "s_nationkey"},
-        supplier_data
+        {0, 3}, 130, supplier_data,
+        [](const std::vector<std::string>& f, Supplier& row) {
+            return parseInt(f[0], row.suppkey) &&
+                   parseInt(f[1], row.nationkey);
+        }
     );
 
-    success = success && loadTPCHTable(
+    success = success && loadTPCHTable<Nation>(
         table_path, "nation.tbl",
-        {0, 1, 2},
-        {"n_nationkey", "n_name", "n_regionkey"},
-        nation_data
+        {0, 1, 2}, 90, nation_data,
+        [](const std::vector<std::string>& f, Nation& row) {
+            return parseInt(f[0], row.nationkey) &&
+                   ((row.name = f[1]), true) &&
+                   parseInt(f[2], row.regionkey);
+        }
     );
 
-    success = success && loadTPCHTable(
+    success = success && loadTPCHTable<Region>(
         table_path, "region.tbl",
-        {0, 1},
-        {"r_regionkey", "r_name"},
-        region_data
+        {0, 1}, 70, region_data,
+        [](const std::vector<std::string>& f, Region& row) {
+            return parseInt(f[0], row.regionkey) &&
+                   ((row.name = f[1]), true);
+        }
     );
 
     if (!success) {
@@ -277,19 +356,21 @@ bool readTPCHData(
     return true;
 }
 
+// ---------------------------------------------------------
+// 3. Query 5 execution with hash joins and multithreading
+// ---------------------------------------------------------
 
-// Function to execute TPCH Query 5 using multithreading
 bool executeQuery5(
     const std::string& r_name,
     const std::string& start_date,
     const std::string& end_date,
     int num_threads,
-    const std::vector<std::map<std::string, std::string>>& customer_data,
-    const std::vector<std::map<std::string, std::string>>& orders_data,
-    const std::vector<std::map<std::string, std::string>>& lineitem_data,
-    const std::vector<std::map<std::string, std::string>>& supplier_data,
-    const std::vector<std::map<std::string, std::string>>& nation_data,
-    const std::vector<std::map<std::string, std::string>>& region_data,
+    const std::vector<Customer>& customer_data,
+    const std::vector<OrderRecord>& orders_data,
+    const std::vector<LineItem>& lineitem_data,
+    const std::vector<Supplier>& supplier_data,
+    const std::vector<Nation>& nation_data,
+    const std::vector<Region>& region_data,
     std::map<std::string, double>& results
 ) {
     results.clear();
@@ -297,177 +378,170 @@ bool executeQuery5(
     if (num_threads <= 0)
         return false;
 
-    // 1. Find the requested region.
-    std::string targetRegionKey;
-    bool regionFound = false;
+    // Find the requested region.
+    int target_region_key = -1;
 
     for (const auto& region : region_data) {
-        if (region.at("r_name") == r_name) {
-            targetRegionKey = region.at("r_regionkey");
-            regionFound = true;
+        if (region.name == r_name) {
+            target_region_key = region.regionkey;
             break;
         }
     }
 
-    if (!regionFound)
+    if (target_region_key == -1)
         return true;
 
-    // 2. Get nation keys and names belonging to the region.
-    std::unordered_map<std::string, std::string> nationNames;
+    // Nation key -> nation name for the requested region.
+    std::unordered_map<int, std::string> nation_names;
+    nation_names.reserve(nation_data.size());
 
     for (const auto& nation : nation_data) {
-        if (nation.at("n_regionkey") == targetRegionKey) {
-            nationNames[nation.at("n_nationkey")] =
-                nation.at("n_name");
+        if (nation.regionkey == target_region_key) {
+            nation_names.emplace(nation.nationkey, nation.name);
         }
     }
 
-    if (nationNames.empty())
+    if (nation_names.empty())
         return true;
 
-    // 3. Build customer -> nation hash index.
-    std::unordered_map<std::string, std::string> customerNation;
-    customerNation.reserve(customer_data.size() / 5 + 1);
+    // Customer key -> nation key.
+    std::unordered_map<int, int> customer_nation;
+    customer_nation.reserve(customer_data.size());
 
     for (const auto& customer : customer_data) {
-        const std::string& nationKey = customer.at("c_nationkey");
-
-        if (nationNames.find(nationKey) != nationNames.end()) {
-            customerNation[customer.at("c_custkey")] = nationKey;
+        if (nation_names.find(customer.nationkey) != nation_names.end()) {
+            customer_nation.emplace(
+                customer.custkey, customer.nationkey
+            );
         }
     }
 
-    // 4. Build supplier -> nation hash index.
-    std::unordered_map<std::string, std::string> supplierNation;
-    supplierNation.reserve(supplier_data.size() / 5 + 1);
+    // Supplier key -> nation key.
+    std::unordered_map<int, int> supplier_nation;
+    supplier_nation.reserve(supplier_data.size());
 
     for (const auto& supplier : supplier_data) {
-        const std::string& nationKey = supplier.at("s_nationkey");
-
-        if (nationNames.find(nationKey) != nationNames.end()) {
-            supplierNation[supplier.at("s_suppkey")] = nationKey;
+        if (nation_names.find(supplier.nationkey) != nation_names.end()) {
+            supplier_nation.emplace(
+                supplier.suppkey, supplier.nationkey
+            );
         }
     }
 
-    // 5. Select orders within the date range
-    //    whose customers belong to the requested region.
-    std::unordered_map<std::string, std::string> eligibleOrders;
-    eligibleOrders.reserve(orders_data.size() / 10 + 1);
+    // Eligible order key -> customer nation key.
+    std::unordered_map<int, int> eligible_orders;
+    eligible_orders.reserve(orders_data.size() / 4 + 1);
 
     for (const auto& order : orders_data) {
-        const std::string& orderDate = order.at("o_orderdate");
+        if (order.orderdate < start_date ||
+            order.orderdate >= end_date) {
+            continue;
+        }
 
-        if (orderDate < start_date || orderDate >= end_date)
+        auto customer_it = customer_nation.find(order.custkey);
+
+        if (customer_it == customer_nation.end())
             continue;
 
-        auto customerIt =
-            customerNation.find(order.at("o_custkey"));
-
-        if (customerIt == customerNation.end())
-            continue;
-
-        eligibleOrders[order.at("o_orderkey")] =
-            customerIt->second;
+        eligible_orders.emplace(
+            order.orderkey, customer_it->second
+        );
     }
 
-    if (eligibleOrders.empty() || supplierNation.empty())
+    if (eligible_orders.empty() || supplier_nation.empty())
         return true;
 
-    // 6. Parallel lineitem processing.
-    const size_t threadCount = std::min(
+    // Divide lineitem records among worker threads.
+    const size_t thread_count = std::min(
         static_cast<size_t>(num_threads),
         lineitem_data.size()
     );
 
-    if (threadCount == 0)
+    if (thread_count == 0)
         return true;
 
-    // Every thread maintains its own revenue map.
-    std::vector<std::unordered_map<std::string, double>>
-        threadRevenue(threadCount);
+    // Each thread owns its own nation-wise revenue map.
+    std::vector<std::unordered_map<int, double>> thread_revenue(
+        thread_count
+    );
+
+    for (auto& local_revenue : thread_revenue) {
+        local_revenue.reserve(nation_names.size());
+    }
 
     std::vector<std::thread> workers;
-    workers.reserve(threadCount);
+    workers.reserve(thread_count);
 
-    for (size_t t = 0; t < threadCount; ++t) {
-        const size_t start =
-            lineitem_data.size() * t / threadCount;
+    for (size_t t = 0; t < thread_count; ++t) {
+        const size_t begin =
+            lineitem_data.size() * t / thread_count;
 
         const size_t end =
-            lineitem_data.size() * (t + 1) / threadCount;
+            lineitem_data.size() * (t + 1) / thread_count;
 
-        workers.emplace_back([&, t, start, end]() {
-            auto& localRevenue = threadRevenue[t];
+        workers.emplace_back([&, t, begin, end]() {
+            auto& local_revenue = thread_revenue[t];
 
-            for (size_t i = start; i < end; ++i) {
-                const auto& item = lineitem_data[i];
+            for (size_t i = begin; i < end; ++i) {
+                const LineItem& item = lineitem_data[i];
 
-                // Join lineitem -> eligible orders.
-                auto orderIt =
-                    eligibleOrders.find(item.at("l_orderkey"));
+                // Join LineItem with eligible Orders.
+                auto order_it =
+                    eligible_orders.find(item.orderkey);
 
-                if (orderIt == eligibleOrders.end())
+                if (order_it == eligible_orders.end())
                     continue;
 
-                // Join lineitem -> supplier.
-                auto supplierIt =
-                    supplierNation.find(item.at("l_suppkey"));
+                // Join LineItem with Supplier.
+                auto supplier_it =
+                    supplier_nation.find(item.suppkey);
 
-                if (supplierIt == supplierNation.end())
+                if (supplier_it == supplier_nation.end())
                     continue;
 
-                // Customer and supplier must belong to
-                // the same nation.
-                if (orderIt->second != supplierIt->second)
+                // Customer and supplier must have the same nation.
+                if (order_it->second != supplier_it->second)
                     continue;
 
-                // Get nation name.
-                auto nationIt =
-                    nationNames.find(orderIt->second);
-
-                if (nationIt == nationNames.end())
-                    continue;
-
-                // Calculate discounted revenue.
-                const double price = std::strtod(
-                    item.at("l_extendedprice").c_str(), nullptr
-                );
-
-                const double discount = std::strtod(
-                    item.at("l_discount").c_str(), nullptr
-                );
+                // Aggregate discounted revenue by nation.
+                const int nation_key = order_it->second;
 
                 const double revenue =
-                    price * (1.0 - discount);
+                    item.extendedprice * (1.0 - item.discount);
 
-                localRevenue[nationIt->second] += revenue;
+                local_revenue[nation_key] += revenue;
             }
         });
     }
 
-    // Wait for all workers to finish.
+    // Wait for all workers.
     for (auto& worker : workers) {
         worker.join();
     }
 
-    // 7. Merge thread-local results.
-    for (const auto& localRevenue : threadRevenue) {
-        for (const auto& entry : localRevenue) {
-            results[entry.first] += entry.second;
+    // Merge local results into the final nation-name map.
+    for (const auto& local_revenue : thread_revenue) {
+        for (const auto& entry : local_revenue) {
+            auto nation_it = nation_names.find(entry.first);
+
+            if (nation_it != nation_names.end()) {
+                results[nation_it->second] += entry.second;
+            }
         }
     }
 
     return true;
 }
 
-
-// Function to output results to the specified path
+// ---------------------------------------------------------
+// 4. Output results
+// ---------------------------------------------------------
 
 bool outputResults(
     const std::string& result_path,
     const std::map<std::string, double>& results
 ) {
-    std::ofstream output(result_path);
+    std::ofstream output(result_path.c_str());
 
     if (!output.is_open()) {
         std::cerr << "Error: Cannot create result file: "
@@ -475,16 +549,13 @@ bool outputResults(
         return false;
     }
 
-    // Convert map entries into a sortable vector.
-    std::vector<std::pair<std::string, double>> sortedResults(
+    std::vector<std::pair<std::string, double>> sorted_results(
         results.begin(), results.end()
     );
 
-    // Sort by revenue descending.
-    // Use nation name ascending for deterministic tie-breaking.
     std::sort(
-        sortedResults.begin(),
-        sortedResults.end(),
+        sorted_results.begin(),
+        sorted_results.end(),
         [](const std::pair<std::string, double>& a,
            const std::pair<std::string, double>& b) {
             if (a.second != b.second)
@@ -497,13 +568,13 @@ bool outputResults(
     output << "Nation,Revenue\n";
     output << std::fixed << std::setprecision(4);
 
-    for (const auto& entry : sortedResults) {
+    for (const auto& entry : sorted_results) {
         output << entry.first << ","
                << entry.second << '\n';
     }
 
     if (!output.good()) {
-        std::cerr << "Error while writing results.\n";
+        std::cerr << "Error while writing result file.\n";
         return false;
     }
 

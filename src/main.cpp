@@ -17,7 +17,6 @@ int main(int argc, char* argv[]) {
 
     int num_threads = 0;
 
-    // Parse command-line arguments.
     if (!parseArgs(
             argc, argv,
             r_name, start_date, end_date,
@@ -26,28 +25,32 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Prepare table containers.
-    std::vector<std::map<std::string, std::string>> customer_data;
-    std::vector<std::map<std::string, std::string>> orders_data;
-    std::vector<std::map<std::string, std::string>> lineitem_data;
-    std::vector<std::map<std::string, std::string>> supplier_data;
-    std::vector<std::map<std::string, std::string>> nation_data;
-    std::vector<std::map<std::string, std::string>> region_data;
+    // Typed table containers.
+    std::vector<Customer> customer_data;
+    std::vector<OrderRecord> orders_data;
+    std::vector<LineItem> lineitem_data;
+    std::vector<Supplier> supplier_data;
+    std::vector<Nation> nation_data;
+    std::vector<Region> region_data;
 
-    // Measure data-loading time.
+    // Measure data loading.
     auto load_start = std::chrono::steady_clock::now();
 
     if (!readTPCHData(
             table_path,
-            customer_data, orders_data, lineitem_data,
-            supplier_data, nation_data, region_data)) {
+            customer_data,
+            orders_data,
+            lineitem_data,
+            supplier_data,
+            nation_data,
+            region_data)) {
         std::cerr << "Failed to read TPCH data.\n";
         return 1;
     }
 
     auto load_end = std::chrono::steady_clock::now();
 
-    // Measure query execution time.
+    // Measure query execution.
     std::map<std::string, double> results;
 
     auto query_start = std::chrono::steady_clock::now();
@@ -55,14 +58,15 @@ int main(int argc, char* argv[]) {
     if (!executeQuery5(
             r_name, start_date, end_date, num_threads,
             customer_data, orders_data, lineitem_data,
-            supplier_data, nation_data, region_data, results)) {
+            supplier_data, nation_data, region_data,
+            results)) {
         std::cerr << "Failed to execute TPCH Query 5.\n";
         return 1;
     }
 
     auto query_end = std::chrono::steady_clock::now();
 
-    // Measure result-writing time.
+    // Measure result writing.
     auto output_start = std::chrono::steady_clock::now();
 
     if (!outputResults(result_path, results)) {
@@ -72,34 +76,39 @@ int main(int argc, char* argv[]) {
 
     auto output_end = std::chrono::steady_clock::now();
 
-    // Calculate timings in seconds.
-    double load_time =
-        std::chrono::duration<double>(load_end - load_start).count();
+    const double load_time =
+        std::chrono::duration<double>(
+            load_end - load_start
+        ).count();
 
-    double query_time =
-        std::chrono::duration<double>(query_end - query_start).count();
+    const double query_time =
+        std::chrono::duration<double>(
+            query_end - query_start
+        ).count();
 
-    double output_time =
-        std::chrono::duration<double>(output_end - output_start).count();
-
-    double total_time = load_time + query_time + output_time;
+    const double output_time =
+        std::chrono::duration<double>(
+            output_end - output_start
+        ).count();
 
     std::cout << "\n========== PERFORMANCE REPORT ==========\n";
-    std::cout << "Threads              : " << num_threads << '\n';
+    std::cout << "Data structure        : Typed structs\n";
+    std::cout << "Threads               : " << num_threads << '\n';
 
     std::cout << std::fixed << std::setprecision(3);
 
-    std::cout << "Data loading time    : "
+    std::cout << "Data loading time     : "
               << load_time << " seconds\n";
 
-    std::cout << "Query execution time : "
+    std::cout << "Query execution time  : "
               << query_time << " seconds\n";
 
-    std::cout << "Result output time   : "
+    std::cout << "Result output time    : "
               << output_time << " seconds\n";
 
-    std::cout << "Total measured time  : "
-              << total_time << " seconds\n";
+    std::cout << "Total measured time   : "
+              << load_time + query_time + output_time
+              << " seconds\n";
 
     std::cout << "=========================================\n";
     std::cout << "TPCH Query 5 completed successfully.\n";
