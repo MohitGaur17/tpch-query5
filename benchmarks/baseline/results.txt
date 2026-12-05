@@ -1,12 +1,12 @@
 TPC-H Query 5 - SF2
-Data representation: vector<map<string,string>>
+Data structure: vector<map<string,string>>
 
 1 Thread:
-Run 1: 52.96 seconds
-Run 2: 58.42 seconds
+Wall time: 52.96 seconds
+Additional run: 58.42 seconds
 
 4 Threads:
-Run 1: 35.63 seconds
+Wall time: 35.63 seconds
 
 Maximum RSS:
 1 Thread: 7042472 KB
@@ -15,9 +15,9 @@ Maximum RSS:
 Preliminary speedup: 1.49x
 Preliminary runtime reduction: 32.72%
 
+Correctness:
+1-thread and 4-thread output files are identical.
+
 Dataset: SF2
 Region: ASIA
-Date range: 1994-01-01 to 1995-01-01
-
-1-thread and 4-thread output files are identical.
-Timings are preliminary, not repeated benchmark medians.
+Date range: [1994-01-01, 1995-01-01)
