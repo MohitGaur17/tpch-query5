@@ -8,6 +8,7 @@
 #include <utility>
 #include <unordered_map>
 #include <cstdlib>
+#include <iomanip>
 
 // Function to parse command line arguments
 bool parseArgs(
@@ -461,7 +462,55 @@ bool executeQuery5(
 
 
 // Function to output results to the specified path
-bool outputResults(const std::string& result_path, const std::map<std::string, double>& results) {
-    // TODO: Implement outputting results to a file
-    return false;
-} 
+
+bool outputResults(
+    const std::string& result_path,
+    const std::map<std::string, double>& results
+) {
+    std::ofstream output(result_path);
+
+    if (!output.is_open()) {
+        std::cerr << "Error: Cannot create result file: "
+                  << result_path << '\n';
+        return false;
+    }
+
+    // Convert map entries into a sortable vector.
+    std::vector<std::pair<std::string, double>> sortedResults(
+        results.begin(), results.end()
+    );
+
+    // Sort by revenue descending.
+    // Use nation name ascending for deterministic tie-breaking.
+    std::sort(
+        sortedResults.begin(),
+        sortedResults.end(),
+        [](const std::pair<std::string, double>& a,
+           const std::pair<std::string, double>& b) {
+            if (a.second != b.second)
+                return a.second > b.second;
+
+            return a.first < b.first;
+        }
+    );
+
+    output << "Nation,Revenue\n";
+    output << std::fixed << std::setprecision(4);
+
+    for (const auto& entry : sortedResults) {
+        output << entry.first << ","
+               << entry.second << '\n';
+    }
+
+    if (!output.good()) {
+        std::cerr << "Error while writing results.\n";
+        return false;
+    }
+
+    output.close();
+
+    std::cout << "Results written to: "
+              << result_path << '\n';
+
+    return true;
+}
