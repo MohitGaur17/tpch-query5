@@ -1,0 +1,11 @@
+--- a/src/query5.cpp
++++ b/src/query5.cpp
+@@ -323,7 +323,7 @@
+ 
+     success = success && loadTPCHTable<LineItem>(
+         table_path, "lineitem.tbl",
+-        {0, 2, 5, 6}, 140, lineitem_data,
++        {0, 2, 5, 6}, 127, lineitem_data,
+         [](const std::vector<std::string>& f, LineItem& row) {
+             return parseInt(f[0], row.orderkey) &&
+                    parseInt(f[1], row.suppkey) &&

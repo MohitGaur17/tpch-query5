@@ -1,0 +1,25 @@
+Measured 2026-12-06 UTC
+C++ flags: -O3 -DNDEBUG -std=c++11
+Allocator: jemalloc 5.3.0-4, MALLOC_CONF=narenas:1
+DBGEN source: electrum/tpch-dbgen@32f1c1b, DBGEN 2.14.0
+Baseline source: baseline-map-v1 (75aed8d)
+Typed source stages (SHA-256 of src/query5.cpp):
+checked 7f95a61ebb7479d2d910c99b179314ee35e22f8db92429f9e350d58201399adb
+reserve 104080a6abb10fe83f893e2033972165feb3e0d4ddc7238ae7711a8e816f3523
+in-place a101766e655c8fa13e08185860b119446a4643910d10286b6a59b380b36da337
+
+Linux 6.18.58.1-microsoft-standard-WSL2
+Architecture:                            x86_64
+CPU(s):                                  20
+Model name:                              13th Gen Intel(R) Core(TM) i9-13900H
+               total        used        free      shared  buff/cache   available
+Mem:           7.6Gi       1.3Gi       3.9Gi       4.6Mi       2.5Gi       6.3Gi
+Swap:          2.0Gi       1.1Gi       880Mi
+c++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+cmake version 4.2.3
+4e009bb84eb772bee62229792da2ac96df12789498fa0fb21ef9034b265864a1  customer.tbl
+445f5fef7da121ce59fa6a0c1b4ec6fc7aaa3ca8c8ecbbec59444129713a7120  orders.tbl
+91fd3a26745e2d2b0f4822a950390576a5029e3b6368d36d1076e62cbb861714  lineitem.tbl
+8f9a268b9a511d23226c6daef2459d7e993aaa6f700d434b7551445ffe544e45  supplier.tbl
+66f96949939fa8fdf1c4ffed1e5f6c2842fe11a14b51fdc6ed1e17460031e8c5  nation.tbl
+6022658d673924389b54dcb70fa8c3d6da1b0d7afa3c1c017bab62a019df404f  region.tbl

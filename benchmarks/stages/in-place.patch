@@ -1,0 +1,201 @@
+--- a/src/query5.cpp
++++ b/src/query5.cpp
+@@ -33,15 +33,20 @@
+     return table_path + "/" + filename;
+ }
+ 
+-static bool parseInt(const std::string& text, int& value) {
++struct Field {
++    const char* data;
++    size_t size;
++};
++
++static bool parseInt(Field field, int& value) {
+     char* end = NULL;
+     errno = 0;
+ 
+-    long parsed = std::strtol(text.c_str(), &end, 10);
++    long parsed = std::strtol(field.data, &end, 10);
+ 
+     if (errno == ERANGE ||
+-        end == text.c_str() ||
+-        *end != '\0' ||
++        end == field.data ||
++        end != field.data + field.size ||
+         parsed < INT_MIN ||
+         parsed > INT_MAX) {
+         return false;
+@@ -51,15 +56,15 @@
+     return true;
+ }
+ 
+-static bool parseDouble(const std::string& text, double& value) {
++static bool parseDouble(Field field, double& value) {
+     char* end = NULL;
+     errno = 0;
+ 
+-    double parsed = std::strtod(text.c_str(), &end);
++    double parsed = std::strtod(field.data, &end);
+ 
+     if (errno == ERANGE ||
+-        end == text.c_str() ||
+-        *end != '\0' ||
++        end == field.data ||
++        end != field.data + field.size ||
+         !std::isfinite(parsed)) {
+         return false;
+     }
+@@ -68,14 +73,15 @@
+     return true;
+ }
+ 
+-static bool validDate(const std::string& date) {
+-    if (date.size() != 10 ||
++static bool validDate(Field field) {
++    const char* date = field.data;
++    if (field.size != 10 ||
+         date[4] != '-' ||
+         date[7] != '-') {
+         return false;
+     }
+ 
+-    for (size_t i = 0; i < date.size(); ++i) {
++    for (size_t i = 0; i < field.size; ++i) {
+         if (i != 4 && i != 7 &&
+             (date[i] < '0' || date[i] > '9')) {
+             return false;
+@@ -95,16 +101,13 @@
+     return day >= 1 && day <= last_day;
+ }
+ 
+-// Extract selected fields from a pipe-delimited TPC-H row.
+-// Column indices must be in ascending order.
++// Split selected columns in place so numeric conversion can use the line buffer.
++// The field views expire on the next read. Column indices must be sorted.
+ static bool extractColumns(
+-    const std::string& line,
++    std::string& line,
+     const std::vector<size_t>& column_indices,
+-    std::vector<std::string>& values
++    std::vector<Field>& values
+ ) {
+-    values.clear();
+-    values.resize(column_indices.size());
+-
+     size_t field_index = 0;
+     size_t selected_index = 0;
+     size_t start = 0;
+@@ -118,9 +121,9 @@
+             end = line.size();
+ 
+         if (field_index == column_indices[selected_index]) {
+-            values[selected_index] =
+-                line.substr(start, end - start);
+-
++            if (end != line.size())
++                line[end] = '\0';
++            values[selected_index] = {line.c_str() + start, end - start};
+             ++selected_index;
+         }
+ 
+@@ -172,7 +175,7 @@
+     }
+ 
+     std::string line;
+-    std::vector<std::string> fields;
++    std::vector<Field> fields(column_indices.size());
+     size_t row_number = 0;
+ 
+     while (std::getline(file, line)) {
+@@ -238,7 +241,7 @@
+         else if (option == "--end_date")
+             end_date = value;
+         else if (option == "--threads") {
+-            if (!parseInt(value, num_threads) || num_threads <= 0) {
++            if (!parseInt({value.c_str(), value.size()}, num_threads) || num_threads <= 0) {
+                 std::cerr << "Error: Invalid thread count.\n";
+                 return false;
+             }
+@@ -265,8 +268,8 @@
+         return false;
+     }
+ 
+-    if (!validDate(start_date) ||
+-        !validDate(end_date) ||
++    if (!validDate({start_date.c_str(), start_date.size()}) ||
++        !validDate({end_date.c_str(), end_date.size()}) ||
+         start_date >= end_date) {
+ 
+         std::cerr << "Error: Invalid date range.\n";
+@@ -301,7 +304,7 @@
+     success = success && loadTPCHTable<Customer>(
+         table_path, "customer.tbl",
+         {0, 3}, 150, customer_data,
+-        [](const std::vector<std::string>& f, Customer& row) {
++        [](const std::vector<Field>& f, Customer& row) {
+             return parseInt(f[0], row.custkey) &&
+                    parseInt(f[1], row.nationkey);
+         }
+@@ -310,21 +313,23 @@
+     success = success && loadTPCHTable<OrderRecord>(
+         table_path, "orders.tbl",
+         {0, 1, 4}, 110, orders_data,
+-        [](const std::vector<std::string>& f, OrderRecord& row) {
++        [](const std::vector<Field>& f, OrderRecord& row) {
+             if (!parseInt(f[0], row.orderkey) ||
+-                !parseInt(f[1], row.custkey)) {
++                !parseInt(f[1], row.custkey) ||
++                !validDate(f[2])) {
+                 return false;
+             }
+ 
+-            row.orderdate = f[2];
+-            return validDate(row.orderdate);
++            row.orderdate.assign(f[2].data, f[2].size);
++            return true;
+         }
+     );
+ 
++    // DBGEN SF2 lineitem rows average about 128 bytes, including the newline.
+     success = success && loadTPCHTable<LineItem>(
+         table_path, "lineitem.tbl",
+         {0, 2, 5, 6}, 127, lineitem_data,
+-        [](const std::vector<std::string>& f, LineItem& row) {
++        [](const std::vector<Field>& f, LineItem& row) {
+             return parseInt(f[0], row.orderkey) &&
+                    parseInt(f[1], row.suppkey) &&
+                    parseDouble(f[2], row.extendedprice) &&
+@@ -335,7 +340,7 @@
+     success = success && loadTPCHTable<Supplier>(
+         table_path, "supplier.tbl",
+         {0, 3}, 130, supplier_data,
+-        [](const std::vector<std::string>& f, Supplier& row) {
++        [](const std::vector<Field>& f, Supplier& row) {
+             return parseInt(f[0], row.suppkey) &&
+                    parseInt(f[1], row.nationkey);
+         }
+@@ -344,9 +349,9 @@
+     success = success && loadTPCHTable<Nation>(
+         table_path, "nation.tbl",
+         {0, 1, 2}, 90, nation_data,
+-        [](const std::vector<std::string>& f, Nation& row) {
++        [](const std::vector<Field>& f, Nation& row) {
++            row.name.assign(f[1].data, f[1].size);
+             return parseInt(f[0], row.nationkey) &&
+-                   ((row.name = f[1]), true) &&
+                    parseInt(f[2], row.regionkey);
+         }
+     );
+@@ -354,9 +359,9 @@
+     success = success && loadTPCHTable<Region>(
+         table_path, "region.tbl",
+         {0, 1}, 70, region_data,
+-        [](const std::vector<std::string>& f, Region& row) {
+-            return parseInt(f[0], row.regionkey) &&
+-                   ((row.name = f[1]), true);
++        [](const std::vector<Field>& f, Region& row) {
++            row.name.assign(f[1].data, f[1].size);
++            return parseInt(f[0], row.regionkey);
+         }
+     );
+ 
