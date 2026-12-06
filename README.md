@@ -34,10 +34,10 @@ The query builds customer and supplier indexes in separate jobs. Workers filter 
 
 | Branch | Role |
 |---|---|
-| `master` | Default branch with the earlier validated typed implementation and its benchmark evidence. |
+| `master` | Default submission branch with the current parallel implementation, validation, and benchmark evidence. |
 | `baseline-map` | Map-based implementation using string keys and values |
 | `optimized-typed` | Typed implementation development history before parallel loading. |
-| `performance/parallel-query5` | This implementation, with parallel loading, index construction, and LINEITEM processing. |
+| `performance/parallel-query5` | Development branch for the parallel implementation now on `master`. |
 
 ## Generate SF2 data
 
@@ -64,10 +64,10 @@ The `gnu17` flag lets the legacy C source build with GCC 15. DBGEN writes eight 
 
 ## Build and run
 
-Use CMake 3.10 or later and a compiler with C++11 support. The examples use GNU `time` to report end-to-end wall time and peak memory. If you already have the parallel branch checked out, start at `mkdir` from the project root.
+Use CMake 3.10 or later and a compiler with C++11 support. The examples use GNU `time` to report end-to-end wall time and peak memory. If you already have `master` checked out, start at `mkdir` from the project root.
 
 ```bash
-git clone --branch performance/parallel-query5 https://github.com/MohitGaur17/tpch-query5.git
+git clone --branch master https://github.com/MohitGaur17/tpch-query5.git
 cd tpch-query5
 mkdir -p build/release
 (cd build/release && cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_EXTENSIONS=OFF ../..)
@@ -124,7 +124,7 @@ Peak RSS fell by 93.3% at both thread counts. Baseline I/O varied substantially 
 
 ## Submission evidence
 
-- Share the GitHub branch or commit containing the implementation you benchmarked.
+- Share the repository homepage. The default `master` branch contains the implementation benchmarked below.
 - Include the five SF2 rows and the measured 1-thread and 4-thread wall times. [Verified SF2 result](benchmarks/sql-reference.csv) · [Benchmark report](benchmarks/comparison.md#parallel-loading-and-query-execution)
 - The terminal image was rendered from a live WSL2 session running the current parallel build. It shows one run per thread count and the matching CSV. Attach a native terminal screenshot for the assignment's screenshot requirement. [Parallel terminal image](benchmarks/evidence/parallel-terminal.png) · [Transcript](benchmarks/evidence/parallel-terminal.txt)
 
