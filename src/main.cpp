@@ -2,13 +2,14 @@
 #include "query5.hpp"
 
 #include <iostream>
+#include <exception>
 #include <string>
 #include <vector>
 #include <map>
 #include <chrono>
 #include <iomanip>
 
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[]) try {
     std::string r_name;
     std::string start_date;
     std::string end_date;
@@ -27,8 +28,8 @@ int main(int argc, char* argv[]) {
 
     // Typed table containers.
     std::vector<Customer> customer_data;
-    std::vector<OrderRecord> orders_data;
-    std::vector<LineItem> lineitem_data;
+    std::vector<std::vector<OrderRecord>> orders_data;
+    std::vector<std::vector<LineItem>> lineitem_data;
     std::vector<Supplier> supplier_data;
     std::vector<Nation> nation_data;
     std::vector<Region> region_data;
@@ -37,7 +38,7 @@ int main(int argc, char* argv[]) {
     auto load_start = std::chrono::steady_clock::now();
 
     if (!readTPCHData(
-            table_path,
+            table_path, num_threads,
             customer_data,
             orders_data,
             lineitem_data,
@@ -114,4 +115,7 @@ int main(int argc, char* argv[]) {
     std::cout << "TPCH Query 5 completed successfully.\n";
 
     return 0;
+} catch (const std::exception& error) {
+    std::cerr << "Query 5 failed: " << error.what() << '\n';
+    return 1;
 }

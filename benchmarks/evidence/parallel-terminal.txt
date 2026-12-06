@@ -1,0 +1,26 @@
+$ data=../tpch-data/sf2
+$ binary=build/assignment/tpch_query5
+
+$ "$binary" --r_name ASIA --start_date 1994-01-01 --end_date 1995-01-01 \
+>   --threads 1 --table_path "$data" --result_path "build/assignment/query5-1.csv"
+Loaded 11997996 rows from lineitem.tbl
+Threads               : 1
+Data loading time     : 10.892 seconds
+Query execution time  : 0.406 seconds
+Wall 11.33 s, peak RSS 323180 KiB
+
+$ "$binary" --r_name ASIA --start_date 1994-01-01 --end_date 1995-01-01 \
+>   --threads 4 --table_path "$data" --result_path "build/assignment/query5-4.csv"
+Loaded 11997996 rows from lineitem.tbl
+Threads               : 4
+Data loading time     : 2.543 seconds
+Query execution time  : 0.124 seconds
+Wall 2.70 s, peak RSS 322888 KiB
+
+$ cmp build/assignment/query5-{1,4}.csv && cat build/assignment/query5-4.csv
+Nation,Revenue
+INDONESIA,115979499.6518
+CHINA,109568736.2163
+INDIA,106258458.1656
+JAPAN,104738341.0311
+VIETNAM,98052109.1293

@@ -13,8 +13,9 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
-#include <new>
-#include <system_error>
+#include <exception>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 
 // ---------------------------------------------------------
@@ -137,78 +138,164 @@ static bool extractColumns(
     return selected_index == column_indices.size();
 }
 
-// Generic typed table loader.
+template <typename Work>
+static void runWorkers(size_t count, Work work) {
+    if (count == 1) {
+        work(0);
+        return;
+    }
+
+    std::vector<std::exception_ptr> errors(count);
+    std::vector<std::thread> workers;
+    workers.reserve(count - 1);
+
+    auto guarded = [&](size_t index) {
+        try {
+            work(index);
+        } catch (...) {
+            errors[index] = std::current_exception();
+        }
+    };
+
+    std::exception_ptr launch_error;
+    try {
+        for (size_t i = 1; i < count; ++i)
+            workers.emplace_back(guarded, i);
+        guarded(0);
+    } catch (...) {
+        launch_error = std::current_exception();
+    }
+
+    for (auto& worker : workers)
+        worker.join();
+
+    if (launch_error)
+        std::rethrow_exception(launch_error);
+    for (const auto& error : errors) {
+        if (error)
+            std::rethrow_exception(error);
+    }
+}
+
+static std::ifstream openTable(const std::string& path) {
+    std::ifstream file(path.c_str(), std::ios::binary);
+    if (!file)
+        throw std::runtime_error("Error: Cannot open " + path);
+    return file;
+}
+
+static std::streamoff tableSize(std::ifstream& file, const std::string& path) {
+    file.seekg(0, std::ios::end);
+    const auto size = file.tellg();
+    file.seekg(0);
+    if (!file || size < 0)
+        throw std::runtime_error("Cannot determine size of " + path);
+    return size;
+}
+
 template <typename Row, typename Parser>
-static bool loadTPCHTable(
-    const std::string& table_path,
-    const std::string& filename,
-    const std::vector<size_t>& column_indices,
+static void loadTableRange(
+    std::ifstream& file,
+    const std::string& name,
+    const std::vector<size_t>& columns,
     size_t estimated_row_length,
+    std::streamoff begin,
+    std::streamoff end,
     std::vector<Row>& data,
     Parser parser
 ) {
-    const std::string filepath =
-        getTableFilePath(table_path, filename);
-
-    std::ifstream file(filepath.c_str());
-
-    if (!file.is_open()) {
-        std::cerr << "Error: Cannot open " << filepath << '\n';
-        return false;
+    auto offset = begin;
+    if (begin != 0) {
+        // If begin already points to a row, the previous byte is its newline.
+        file.seekg(begin - 1);
+        file.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        if (file.bad() || (!file && !file.eof()))
+            throw std::runtime_error("Error seeking in " + name);
+        if (file.eof())
+            return;
+        offset = file.tellg();
     }
 
-    // Estimate capacity from file size to reduce vector reallocations.
-    file.seekg(0, std::ios::end);
-    std::streamoff file_size = file.tellg();
-    file.seekg(0, std::ios::beg);
-
-    if (!file) {
-        std::cerr << "Cannot determine size of " << filepath << '\n';
-        return false;
-    }
-
-    if (file_size > 0 && estimated_row_length > 0) {
-        size_t estimated_rows =
-            static_cast<size_t>(file_size) / estimated_row_length + 1;
-
-        data.reserve(estimated_rows);
-    }
+    if (offset >= end)
+        return;
+    data.reserve(static_cast<size_t>(end - offset) / estimated_row_length + 1);
 
     std::string line;
-    std::vector<Field> fields(column_indices.size());
+    std::vector<Field> fields(columns.size());
     size_t row_number = 0;
+    while (offset < end) {
+        if (!std::getline(file, line))
+            throw std::runtime_error("Error while reading " + name);
 
-    while (std::getline(file, line)) {
+        const auto row_offset = offset;
+        offset += static_cast<std::streamoff>(line.size()) + !file.eof();
         ++row_number;
         if (line.empty())
             continue;
 
-        if (!extractColumns(line, column_indices, fields)) {
-            std::cerr << "Invalid row " << row_number
-                      << " in " << filename << '\n';
-            return false;
-        }
-
         Row row = {};
-
-        if (!parser(fields, row)) {
-            std::cerr << "Invalid data in row " << row_number
-                      << " of " << filename << '\n';
-            return false;
+        if (!extractColumns(line, columns, fields) || !parser(fields, row)) {
+            const auto location = begin == 0
+                ? "row " + std::to_string(row_number)
+                : "byte " + std::to_string(row_offset);
+            throw std::runtime_error("Invalid data in " + location + " of " + name);
         }
 
         data.push_back(std::move(row));
     }
+}
 
-    if (file.bad() || !file.eof()) {
-        std::cerr << "Error while reading " << filename << '\n';
-        return false;
-    }
+template <typename Row, typename Parser>
+static void loadTPCHTable(
+    const std::string& directory,
+    const std::string& name,
+    const std::vector<size_t>& columns,
+    size_t estimated_row_length,
+    std::vector<Row>& data,
+    Parser parser
+) {
+    const auto path = getTableFilePath(directory, name);
+    auto file = openTable(path);
+    loadTableRange(file, name, columns, estimated_row_length,
+                   0, tableSize(file, path), data, parser);
+    std::cout << "Loaded " << data.size() << " rows from " << name << '\n';
+}
 
-    std::cout << "Loaded " << data.size()
-              << " rows from " << filename << '\n';
+template <typename Row, typename Parser>
+static void loadPartitionedTable(
+    const std::string& directory,
+    const std::string& name,
+    const std::vector<size_t>& columns,
+    size_t estimated_row_length,
+    int num_threads,
+    std::vector<std::vector<Row>>& partitions,
+    Parser parser
+) {
+    const auto path = getTableFilePath(directory, name);
+    auto first = openTable(path);
+    const auto size = tableSize(first, path);
+    const auto count = std::min<std::streamoff>(
+        num_threads, std::max<std::streamoff>(1, size / (64 * 1024)));
+    partitions.resize(static_cast<size_t>(count));
 
-    return true;
+    runWorkers(partitions.size(), [&](size_t index) {
+        const auto width = size / count;
+        const auto begin = width * static_cast<std::streamoff>(index);
+        const auto end = index + 1 == partitions.size() ? size : begin + width;
+        if (index == 0) {
+            loadTableRange(first, name, columns, estimated_row_length,
+                           begin, end, partitions[index], parser);
+        } else {
+            auto file = openTable(path);
+            loadTableRange(file, name, columns, estimated_row_length,
+                           begin, end, partitions[index], parser);
+        }
+    });
+
+    size_t rows = 0;
+    for (const auto& partition : partitions)
+        rows += partition.size();
+    std::cout << "Loaded " << rows << " rows from " << name << '\n';
 }
 
 // ---------------------------------------------------------
@@ -285,9 +372,10 @@ bool parseArgs(
 
 bool readTPCHData(
     const std::string& table_path,
+    int num_threads,
     std::vector<Customer>& customer_data,
-    std::vector<OrderRecord>& orders_data,
-    std::vector<LineItem>& lineitem_data,
+    std::vector<std::vector<OrderRecord>>& orders_data,
+    std::vector<std::vector<LineItem>>& lineitem_data,
     std::vector<Supplier>& supplier_data,
     std::vector<Nation>& nation_data,
     std::vector<Region>& region_data
@@ -299,9 +387,7 @@ bool readTPCHData(
     nation_data.clear();
     region_data.clear();
 
-    bool success = true;
-
-    success = success && loadTPCHTable<Customer>(
+    loadTPCHTable<Customer>(
         table_path, "customer.tbl",
         {0, 3}, 150, customer_data,
         [](const std::vector<Field>& f, Customer& row) {
@@ -310,9 +396,9 @@ bool readTPCHData(
         }
     );
 
-    success = success && loadTPCHTable<OrderRecord>(
+    loadPartitionedTable<OrderRecord>(
         table_path, "orders.tbl",
-        {0, 1, 4}, 110, orders_data,
+        {0, 1, 4}, 110, num_threads, orders_data,
         [](const std::vector<Field>& f, OrderRecord& row) {
             if (!parseInt(f[0], row.orderkey) ||
                 !parseInt(f[1], row.custkey) ||
@@ -326,18 +412,20 @@ bool readTPCHData(
     );
 
     // DBGEN SF2 lineitem rows average about 128 bytes, including the newline.
-    success = success && loadTPCHTable<LineItem>(
+    loadPartitionedTable<LineItem>(
         table_path, "lineitem.tbl",
-        {0, 2, 5, 6}, 127, lineitem_data,
+        {0, 2, 5, 6}, 127, num_threads, lineitem_data,
         [](const std::vector<Field>& f, LineItem& row) {
-            return parseInt(f[0], row.orderkey) &&
-                   parseInt(f[1], row.suppkey) &&
-                   parseDouble(f[2], row.extendedprice) &&
-                   parseDouble(f[3], row.discount);
+            double price, discount;
+            if (!parseInt(f[0], row.orderkey) || !parseInt(f[1], row.suppkey) ||
+                !parseDouble(f[2], price) || !parseDouble(f[3], discount))
+                return false;
+            row.revenue = price * (1.0 - discount);
+            return true;
         }
     );
 
-    success = success && loadTPCHTable<Supplier>(
+    loadTPCHTable<Supplier>(
         table_path, "supplier.tbl",
         {0, 3}, 130, supplier_data,
         [](const std::vector<Field>& f, Supplier& row) {
@@ -346,7 +434,7 @@ bool readTPCHData(
         }
     );
 
-    success = success && loadTPCHTable<Nation>(
+    loadTPCHTable<Nation>(
         table_path, "nation.tbl",
         {0, 1, 2}, 90, nation_data,
         [](const std::vector<Field>& f, Nation& row) {
@@ -356,7 +444,7 @@ bool readTPCHData(
         }
     );
 
-    success = success && loadTPCHTable<Region>(
+    loadTPCHTable<Region>(
         table_path, "region.tbl",
         {0, 1}, 70, region_data,
         [](const std::vector<Field>& f, Region& row) {
@@ -364,17 +452,6 @@ bool readTPCHData(
             return parseInt(f[0], row.regionkey);
         }
     );
-
-    if (!success) {
-        customer_data.clear();
-        orders_data.clear();
-        lineitem_data.clear();
-        supplier_data.clear();
-        nation_data.clear();
-        region_data.clear();
-
-        return false;
-    }
 
     return true;
 }
@@ -389,8 +466,8 @@ bool executeQuery5(
     const std::string& end_date,
     int num_threads,
     const std::vector<Customer>& customer_data,
-    const std::vector<OrderRecord>& orders_data,
-    const std::vector<LineItem>& lineitem_data,
+    const std::vector<std::vector<OrderRecord>>& orders_data,
+    const std::vector<std::vector<LineItem>>& lineitem_data,
     const std::vector<Supplier>& supplier_data,
     const std::vector<Nation>& nation_data,
     const std::vector<Region>& region_data,
@@ -414,146 +491,127 @@ bool executeQuery5(
     if (target_region_key == -1)
         return true;
 
-    // Nation key -> nation name for the requested region.
-    std::unordered_map<int, std::string> nation_names;
-    nation_names.reserve(nation_data.size());
-
+    // Map participating nations to dense aggregation slots.
+    std::unordered_map<int, size_t> nation_slots;
+    std::vector<std::string> nation_names;
     for (const auto& nation : nation_data) {
-        if (nation.regionkey == target_region_key) {
-            nation_names.emplace(nation.nationkey, nation.name);
-        }
+        if (nation.regionkey == target_region_key &&
+            nation_slots.emplace(nation.nationkey, nation_names.size()).second)
+            nation_names.push_back(nation.name);
     }
 
     if (nation_names.empty())
         return true;
 
-    // Customer key -> nation key.
-    std::unordered_map<int, int> customer_nation;
-    customer_nation.reserve(customer_data.size());
-
-    for (const auto& customer : customer_data) {
-        if (nation_names.find(customer.nationkey) != nation_names.end()) {
-            customer_nation.emplace(
-                customer.custkey, customer.nationkey
-            );
-        }
-    }
-
-    // Supplier key -> nation key.
-    std::unordered_map<int, int> supplier_nation;
-    supplier_nation.reserve(supplier_data.size());
-
-    for (const auto& supplier : supplier_data) {
-        if (nation_names.find(supplier.nationkey) != nation_names.end()) {
-            supplier_nation.emplace(
-                supplier.suppkey, supplier.nationkey
-            );
-        }
-    }
-
-    // Eligible order key -> customer nation key.
-    std::unordered_map<int, int> eligible_orders;
-    eligible_orders.reserve(orders_data.size() / 4 + 1);
-
-    for (const auto& order : orders_data) {
-        if (order.orderdate < start_date ||
-            order.orderdate >= end_date) {
-            continue;
-        }
-
-        auto customer_it = customer_nation.find(order.custkey);
-
-        if (customer_it == customer_nation.end())
-            continue;
-
-        eligible_orders.emplace(
-            order.orderkey, customer_it->second
-        );
-    }
-
-    if (eligible_orders.empty() || supplier_nation.empty())
-        return true;
-
-    // Divide lineitem records among worker threads.
-    const size_t thread_count = std::min(
-        static_cast<size_t>(num_threads),
-        lineitem_data.size()
-    );
-
-    if (thread_count == 0)
-        return true;
-
-    // Each thread owns its own nation-wise revenue map.
-    std::vector<std::unordered_map<int, double>> thread_revenue(
-        thread_count
-    );
-
-    for (auto& local_revenue : thread_revenue) {
-        local_revenue.reserve(nation_names.size());
-    }
-
-    std::vector<std::thread> workers;
-    workers.reserve(thread_count);
-
-    auto scan_lineitems = [&](size_t t, size_t begin, size_t end) {
-        auto& local_revenue = thread_revenue[t];
-
-        for (size_t i = begin; i < end; ++i) {
-            const LineItem& item = lineitem_data[i];
-            const auto order = eligible_orders.find(item.orderkey);
-            if (order == eligible_orders.end())
-                continue;
-
-            const auto supplier = supplier_nation.find(item.suppkey);
-            if (supplier == supplier_nation.end() || order->second != supplier->second)
-                continue;
-
-            local_revenue[order->second] += item.extendedprice * (1.0 - item.discount);
+    using NationIndex = std::unordered_map<int, size_t>;
+    NationIndex customer_nation, supplier_nation;
+    const auto& slots = nation_slots;
+    auto build_dimension = [&](size_t index) {
+        if (index == 0) {
+            customer_nation.reserve(customer_data.size());
+            for (const auto& customer : customer_data) {
+                const auto nation = slots.find(customer.nationkey);
+                if (nation != slots.end())
+                    customer_nation.emplace(customer.custkey, nation->second);
+            }
+        } else {
+            supplier_nation.reserve(supplier_data.size());
+            for (const auto& supplier : supplier_data) {
+                const auto nation = slots.find(supplier.nationkey);
+                if (nation != slots.end())
+                    supplier_nation.emplace(supplier.suppkey, nation->second);
+            }
         }
     };
-
-    std::vector<int> worker_failed(thread_count, 0);
-    bool launch_failed = false;
-    try {
-        for (size_t t = 0; t < thread_count; ++t) {
-            const size_t begin = lineitem_data.size() * t / thread_count;
-            const size_t end = lineitem_data.size() * (t + 1) / thread_count;
-
-            workers.emplace_back([&, t, begin, end]() {
-                try {
-                    scan_lineitems(t, begin, end);
-                } catch (const std::bad_alloc&) {
-                    worker_failed[t] = 1;
-                }
-            });
-        }
-    } catch (const std::system_error& error) {
-        std::cerr << "Cannot start query worker: " << error.what() << '\n';
-        launch_failed = true;
-    } catch (const std::bad_alloc&) {
-        std::cerr << "Cannot allocate query worker.\n";
-        launch_failed = true;
+    if (num_threads > 1) {
+        runWorkers(2, build_dimension);
+    } else {
+        build_dimension(0);
+        build_dimension(1);
     }
+    if (customer_nation.empty() || supplier_nation.empty() ||
+        orders_data.empty() || lineitem_data.empty())
+        return true;
 
-    for (auto& worker : workers) {
-        worker.join();
-    }
-    if (launch_failed)
-        return false;
+    // Assign eligible orders to independent hash shards. Each final shard has
+    // one writer and can be probed directly by key during the LINEITEM scan.
+    const size_t order_workers = orders_data.size();
+    size_t shard_count = 1;
+    while (shard_count < std::min<size_t>(order_workers, 64))
+        shard_count *= 2;
+    auto order_shard = [shard_count](int key) {
+        const auto bits = static_cast<unsigned int>(key);
+        return (bits ^ (bits >> 5)) & (shard_count - 1);
+    };
 
-    if (std::find(worker_failed.begin(), worker_failed.end(), 1) != worker_failed.end()) {
-        std::cerr << "Cannot allocate worker revenue.\n";
-        return false;
-    }
-
-    // Merge local results into the final nation-name map.
-    for (const auto& local_revenue : thread_revenue) {
-        for (const auto& entry : local_revenue) {
-            auto nation_it = nation_names.find(entry.first);
-
-            if (nation_it != nation_names.end()) {
-                results[nation_it->second] += entry.second;
+    using OrderEntries = std::vector<std::pair<int, size_t>>;
+    const auto& customers = customer_nation;
+    const auto& suppliers = supplier_nation;
+    std::vector<NationIndex> eligible_orders(shard_count);
+    {
+        std::vector<std::vector<OrderEntries>> entries(
+            order_workers, std::vector<OrderEntries>(shard_count));
+        runWorkers(order_workers, [&](size_t worker) {
+            for (const auto& order : orders_data[worker]) {
+                if (order.orderdate < start_date || order.orderdate >= end_date)
+                    continue;
+                const auto customer = customers.find(order.custkey);
+                if (customer != customers.end())
+                    entries[worker][order_shard(order.orderkey)].emplace_back(
+                        order.orderkey, customer->second);
             }
+        });
+        const size_t builders = std::min(order_workers, shard_count);
+        runWorkers(builders, [&](size_t worker) {
+            for (size_t shard = worker; shard < shard_count; shard += builders) {
+                size_t count = 0;
+                for (const auto& partition : entries)
+                    count += partition[shard].size();
+                auto& index = eligible_orders[shard];
+                // LINEITEM performs many misses. Keep order buckets sparse to
+                // reduce the number of nodes visited on each probe.
+                index.max_load_factor(0.25f);
+                index.reserve(count);
+                for (const auto& partition : entries)
+                    index.insert(partition[shard].begin(), partition[shard].end());
+            }
+        });
+    }
+
+    if (std::all_of(eligible_orders.begin(), eligible_orders.end(),
+                    [](const NationIndex& index) { return index.empty(); }))
+        return true;
+
+    struct Revenue {
+        double amount = 0.0;
+        bool matched = false;
+    };
+
+    const auto& orders = eligible_orders;
+    std::vector<std::vector<Revenue>> partial(
+        lineitem_data.size(), std::vector<Revenue>(nation_names.size()));
+    runWorkers(lineitem_data.size(), [&](size_t worker) {
+        auto& totals = partial[worker];
+        for (const auto& item : lineitem_data[worker]) {
+            const auto& index = orders[order_shard(item.orderkey)];
+            const auto order = index.find(item.orderkey);
+            if (order == index.end())
+                continue;
+
+            const auto supplier = suppliers.find(item.suppkey);
+            if (supplier == suppliers.end() || order->second != supplier->second)
+                continue;
+
+            auto& total = totals[order->second];
+            total.amount += item.revenue;
+            total.matched = true;
+        }
+    });
+
+    for (const auto& totals : partial) {
+        for (size_t i = 0; i < totals.size(); ++i) {
+            if (totals[i].matched)
+                results[nation_names[i]] += totals[i].amount;
         }
     }
 

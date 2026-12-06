@@ -67,6 +67,27 @@ class Query5CLI(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(self.result.read_text(), EXPECTED)
 
+    def test_parallel_ranges_split_long_rows_and_keep_final_row(self):
+        for table in ("orders", "lineitem"):
+            rows = TABLES[table].splitlines()
+            contents = ("x" * 70000 + "|\n\n").join(rows) + "x" * 70000 + "|"
+            (self.directory / f"{table}.tbl").write_text(contents)
+        for threads in (1, 4):
+            with self.subTest(threads=threads):
+                run = self.invoke(threads=threads)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.result.read_text(), EXPECTED)
+
+    def test_invalid_record_in_later_parallel_range(self):
+        lineitem = self.directory / "lineitem.tbl"
+        rows = TABLES["lineitem"].splitlines()
+        rows[-1] = rows[-1].replace("100.00", "nan")
+        lineitem.write_text(("x" * 70000 + "|\n").join(rows))
+        run = self.invoke()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Invalid data in byte", run.stderr)
+        self.assertFalse(self.result.exists())
+
     def test_empty_result(self):
         run = self.invoke(region="UNKNOWN")
         self.assertEqual(run.returncode, 0, run.stderr)

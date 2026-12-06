@@ -22,8 +22,7 @@ struct OrderRecord {
 struct LineItem {
     int orderkey;
     int suppkey;
-    double extendedprice;
-    double discount;
+    double revenue;
 };
 
 // Supplier table
@@ -60,9 +59,10 @@ bool parseArgs(
 // Read TPC-H data
 bool readTPCHData(
     const std::string& table_path,
+    int num_threads,
     std::vector<Customer>& customer_data,
-    std::vector<OrderRecord>& orders_data,
-    std::vector<LineItem>& lineitem_data,
+    std::vector<std::vector<OrderRecord>>& orders_data,
+    std::vector<std::vector<LineItem>>& lineitem_data,
     std::vector<Supplier>& supplier_data,
     std::vector<Nation>& nation_data,
     std::vector<Region>& region_data
@@ -75,8 +75,8 @@ bool executeQuery5(
     const std::string& end_date,
     int num_threads,
     const std::vector<Customer>& customer_data,
-    const std::vector<OrderRecord>& orders_data,
-    const std::vector<LineItem>& lineitem_data,
+    const std::vector<std::vector<OrderRecord>>& orders_data,
+    const std::vector<std::vector<LineItem>>& lineitem_data,
     const std::vector<Supplier>& supplier_data,
     const std::vector<Nation>& nation_data,
     const std::vector<Region>& region_data,
