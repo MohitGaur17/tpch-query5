@@ -37,9 +37,9 @@ The original wall times were 52.96 s and 35.63 s for the map baseline, and 13.59
 
 ## Reproduce the measurements
 
-The commands use Bash, GNU `time`, Python 3 for validation, and the Release build flags `-O3 -DNDEBUG -std=c++11`. The measured machine was WSL2 on an Intel Core i9-13900H with 20 logical CPUs and 7.6 GiB of visible RAM. It used GCC 15.2.0 and CMake 4.2.3. [Dataset hashes and environment](environment.txt)
+The commands use CMake 3.10 or later, Bash, GNU `time`, Python 3 for validation, and the Release build flags `-O3 -DNDEBUG -std=c++11`. The measured machine was WSL2 on an Intel Core i9-13900H with 20 logical CPUs and 7.6 GiB of visible RAM. It used GCC 15.2.0 and CMake 4.2.3. [Dataset hashes and environment](environment.txt)
 
-From the optimized checkout, prepare the baseline and the two intermediate sources. The patches describe the two measured changes and can be reversed in a scratch directory.
+From the final `master` checkout, prepare the baseline and the two intermediate sources. The patches describe the two measured changes and can be reversed in a scratch directory.
 
 ```bash
 project=$PWD
@@ -57,13 +57,15 @@ done
 (cd "$scratch/checked" && git apply -R "$project/benchmarks/stages/reserve.patch")
 
 for stage in baseline checked reserve; do
-    cmake -S "$scratch/$stage" -B "$scratch/$stage/build" \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_EXTENSIONS=OFF
-    cmake --build "$scratch/$stage/build" --parallel
+    mkdir -p "$scratch/$stage/build"
+    (cd "$scratch/$stage/build" && cmake \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_EXTENSIONS=OFF ..)
+    cmake --build "$scratch/$stage/build"
 done
-cmake -S "$project" -B "$scratch/final" \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_EXTENSIONS=OFF
-cmake --build "$scratch/final" --parallel
+mkdir -p "$scratch/final"
+(cd "$scratch/final" && cmake \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_EXTENSIONS=OFF "$project")
+cmake --build "$scratch/final"
 ```
 
 Set `LD_PRELOAD` to the installed jemalloc 5 shared library for the allocator configuration used below. Run from the project checkout.
