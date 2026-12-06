@@ -5,3 +5,6 @@
 *.log
 build/
 
+
+# Generated DBGEN tables
+*.tbl

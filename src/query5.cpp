@@ -12,6 +12,9 @@
 #include <cstdlib>
 #include <cerrno>
 #include <climits>
+#include <cmath>
+#include <new>
+#include <system_error>
 #include <utility>
 
 // ---------------------------------------------------------
@@ -30,15 +33,20 @@ static std::string getTableFilePath(
     return table_path + "/" + filename;
 }
 
-static bool parseInt(const std::string& text, int& value) {
+struct Field {
+    const char* data;
+    size_t size;
+};
+
+static bool parseInt(Field field, int& value) {
     char* end = NULL;
     errno = 0;
 
-    long parsed = std::strtol(text.c_str(), &end, 10);
+    long parsed = std::strtol(field.data, &end, 10);
 
     if (errno == ERANGE ||
-        end == text.c_str() ||
-        *end != '\0' ||
+        end == field.data ||
+        end != field.data + field.size ||
         parsed < INT_MIN ||
         parsed > INT_MAX) {
         return false;
@@ -48,15 +56,16 @@ static bool parseInt(const std::string& text, int& value) {
     return true;
 }
 
-static bool parseDouble(const std::string& text, double& value) {
+static bool parseDouble(Field field, double& value) {
     char* end = NULL;
     errno = 0;
 
-    double parsed = std::strtod(text.c_str(), &end);
+    double parsed = std::strtod(field.data, &end);
 
     if (errno == ERANGE ||
-        end == text.c_str() ||
-        *end != '\0') {
+        end == field.data ||
+        end != field.data + field.size ||
+        !std::isfinite(parsed)) {
         return false;
     }
 
@@ -64,33 +73,41 @@ static bool parseDouble(const std::string& text, double& value) {
     return true;
 }
 
-static bool validDate(const std::string& date) {
-    if (date.size() != 10 ||
+static bool validDate(Field field) {
+    const char* date = field.data;
+    if (field.size != 10 ||
         date[4] != '-' ||
         date[7] != '-') {
         return false;
     }
 
-    for (size_t i = 0; i < date.size(); ++i) {
+    for (size_t i = 0; i < field.size; ++i) {
         if (i != 4 && i != 7 &&
             (date[i] < '0' || date[i] > '9')) {
             return false;
         }
     }
 
-    return true;
+    const int year = (date[0] - '0') * 1000 + (date[1] - '0') * 100 +
+                     (date[2] - '0') * 10 + (date[3] - '0');
+    const int month = (date[5] - '0') * 10 + (date[6] - '0');
+    const int day = (date[8] - '0') * 10 + (date[9] - '0');
+    if (year == 0 || month < 1 || month > 12)
+        return false;
+
+    const int days_per_month[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    const int last_day = days_per_month[month - 1] + (month == 2 && leap_year);
+    return day >= 1 && day <= last_day;
 }
 
-// Extract selected fields from a pipe-delimited TPC-H row.
-// Column indices must be in ascending order.
+// Split selected columns in place so numeric conversion can use the line buffer.
+// The field views expire on the next read. Column indices must be sorted.
 static bool extractColumns(
-    const std::string& line,
+    std::string& line,
     const std::vector<size_t>& column_indices,
-    std::vector<std::string>& values
+    std::vector<Field>& values
 ) {
-    values.clear();
-    values.resize(column_indices.size());
-
     size_t field_index = 0;
     size_t selected_index = 0;
     size_t start = 0;
@@ -104,9 +121,9 @@ static bool extractColumns(
             end = line.size();
 
         if (field_index == column_indices[selected_index]) {
-            values[selected_index] =
-                line.substr(start, end - start);
-
+            if (end != line.size())
+                line[end] = '\0';
+            values[selected_index] = {line.c_str() + start, end - start};
             ++selected_index;
         }
 
@@ -145,6 +162,11 @@ static bool loadTPCHTable(
     std::streamoff file_size = file.tellg();
     file.seekg(0, std::ios::beg);
 
+    if (!file) {
+        std::cerr << "Cannot determine size of " << filepath << '\n';
+        return false;
+    }
+
     if (file_size > 0 && estimated_row_length > 0) {
         size_t estimated_rows =
             static_cast<size_t>(file_size) / estimated_row_length + 1;
@@ -153,14 +175,13 @@ static bool loadTPCHTable(
     }
 
     std::string line;
-    std::vector<std::string> fields;
+    std::vector<Field> fields(column_indices.size());
     size_t row_number = 0;
 
     while (std::getline(file, line)) {
+        ++row_number;
         if (line.empty())
             continue;
-
-        ++row_number;
 
         if (!extractColumns(line, column_indices, fields)) {
             std::cerr << "Invalid row " << row_number
@@ -179,7 +200,7 @@ static bool loadTPCHTable(
         data.push_back(std::move(row));
     }
 
-    if (file.bad()) {
+    if (file.bad() || !file.eof()) {
         std::cerr << "Error while reading " << filename << '\n';
         return false;
     }
@@ -220,7 +241,7 @@ bool parseArgs(
         else if (option == "--end_date")
             end_date = value;
         else if (option == "--threads") {
-            if (!parseInt(value, num_threads) || num_threads <= 0) {
+            if (!parseInt({value.c_str(), value.size()}, num_threads) || num_threads <= 0) {
                 std::cerr << "Error: Invalid thread count.\n";
                 return false;
             }
@@ -247,8 +268,8 @@ bool parseArgs(
         return false;
     }
 
-    if (!validDate(start_date) ||
-        !validDate(end_date) ||
+    if (!validDate({start_date.c_str(), start_date.size()}) ||
+        !validDate({end_date.c_str(), end_date.size()}) ||
         start_date >= end_date) {
 
         std::cerr << "Error: Invalid date range.\n";
@@ -283,7 +304,7 @@ bool readTPCHData(
     success = success && loadTPCHTable<Customer>(
         table_path, "customer.tbl",
         {0, 3}, 150, customer_data,
-        [](const std::vector<std::string>& f, Customer& row) {
+        [](const std::vector<Field>& f, Customer& row) {
             return parseInt(f[0], row.custkey) &&
                    parseInt(f[1], row.nationkey);
         }
@@ -292,21 +313,23 @@ bool readTPCHData(
     success = success && loadTPCHTable<OrderRecord>(
         table_path, "orders.tbl",
         {0, 1, 4}, 110, orders_data,
-        [](const std::vector<std::string>& f, OrderRecord& row) {
+        [](const std::vector<Field>& f, OrderRecord& row) {
             if (!parseInt(f[0], row.orderkey) ||
-                !parseInt(f[1], row.custkey)) {
+                !parseInt(f[1], row.custkey) ||
+                !validDate(f[2])) {
                 return false;
             }
 
-            row.orderdate = f[2];
-            return validDate(row.orderdate);
+            row.orderdate.assign(f[2].data, f[2].size);
+            return true;
         }
     );
 
+    // DBGEN SF2 lineitem rows average about 128 bytes, including the newline.
     success = success && loadTPCHTable<LineItem>(
         table_path, "lineitem.tbl",
-        {0, 2, 5, 6}, 140, lineitem_data,
-        [](const std::vector<std::string>& f, LineItem& row) {
+        {0, 2, 5, 6}, 127, lineitem_data,
+        [](const std::vector<Field>& f, LineItem& row) {
             return parseInt(f[0], row.orderkey) &&
                    parseInt(f[1], row.suppkey) &&
                    parseDouble(f[2], row.extendedprice) &&
@@ -317,7 +340,7 @@ bool readTPCHData(
     success = success && loadTPCHTable<Supplier>(
         table_path, "supplier.tbl",
         {0, 3}, 130, supplier_data,
-        [](const std::vector<std::string>& f, Supplier& row) {
+        [](const std::vector<Field>& f, Supplier& row) {
             return parseInt(f[0], row.suppkey) &&
                    parseInt(f[1], row.nationkey);
         }
@@ -326,9 +349,9 @@ bool readTPCHData(
     success = success && loadTPCHTable<Nation>(
         table_path, "nation.tbl",
         {0, 1, 2}, 90, nation_data,
-        [](const std::vector<std::string>& f, Nation& row) {
+        [](const std::vector<Field>& f, Nation& row) {
+            row.name.assign(f[1].data, f[1].size);
             return parseInt(f[0], row.nationkey) &&
-                   ((row.name = f[1]), true) &&
                    parseInt(f[2], row.regionkey);
         }
     );
@@ -336,9 +359,9 @@ bool readTPCHData(
     success = success && loadTPCHTable<Region>(
         table_path, "region.tbl",
         {0, 1}, 70, region_data,
-        [](const std::vector<std::string>& f, Region& row) {
-            return parseInt(f[0], row.regionkey) &&
-                   ((row.name = f[1]), true);
+        [](const std::vector<Field>& f, Region& row) {
+            row.name.assign(f[1].data, f[1].size);
+            return parseInt(f[0], row.regionkey);
         }
     );
 
@@ -472,51 +495,55 @@ bool executeQuery5(
     std::vector<std::thread> workers;
     workers.reserve(thread_count);
 
-    for (size_t t = 0; t < thread_count; ++t) {
-        const size_t begin =
-            lineitem_data.size() * t / thread_count;
+    auto scan_lineitems = [&](size_t t, size_t begin, size_t end) {
+        auto& local_revenue = thread_revenue[t];
 
-        const size_t end =
-            lineitem_data.size() * (t + 1) / thread_count;
+        for (size_t i = begin; i < end; ++i) {
+            const LineItem& item = lineitem_data[i];
+            const auto order = eligible_orders.find(item.orderkey);
+            if (order == eligible_orders.end())
+                continue;
 
-        workers.emplace_back([&, t, begin, end]() {
-            auto& local_revenue = thread_revenue[t];
+            const auto supplier = supplier_nation.find(item.suppkey);
+            if (supplier == supplier_nation.end() || order->second != supplier->second)
+                continue;
 
-            for (size_t i = begin; i < end; ++i) {
-                const LineItem& item = lineitem_data[i];
+            local_revenue[order->second] += item.extendedprice * (1.0 - item.discount);
+        }
+    };
 
-                // Join LineItem with eligible Orders.
-                auto order_it =
-                    eligible_orders.find(item.orderkey);
+    std::vector<int> worker_failed(thread_count, 0);
+    bool launch_failed = false;
+    try {
+        for (size_t t = 0; t < thread_count; ++t) {
+            const size_t begin = lineitem_data.size() * t / thread_count;
+            const size_t end = lineitem_data.size() * (t + 1) / thread_count;
 
-                if (order_it == eligible_orders.end())
-                    continue;
-
-                // Join LineItem with Supplier.
-                auto supplier_it =
-                    supplier_nation.find(item.suppkey);
-
-                if (supplier_it == supplier_nation.end())
-                    continue;
-
-                // Customer and supplier must have the same nation.
-                if (order_it->second != supplier_it->second)
-                    continue;
-
-                // Aggregate discounted revenue by nation.
-                const int nation_key = order_it->second;
-
-                const double revenue =
-                    item.extendedprice * (1.0 - item.discount);
-
-                local_revenue[nation_key] += revenue;
-            }
-        });
+            workers.emplace_back([&, t, begin, end]() {
+                try {
+                    scan_lineitems(t, begin, end);
+                } catch (const std::bad_alloc&) {
+                    worker_failed[t] = 1;
+                }
+            });
+        }
+    } catch (const std::system_error& error) {
+        std::cerr << "Cannot start query worker: " << error.what() << '\n';
+        launch_failed = true;
+    } catch (const std::bad_alloc&) {
+        std::cerr << "Cannot allocate query worker.\n";
+        launch_failed = true;
     }
 
-    // Wait for all workers.
     for (auto& worker : workers) {
         worker.join();
+    }
+    if (launch_failed)
+        return false;
+
+    if (std::find(worker_failed.begin(), worker_failed.end(), 1) != worker_failed.end()) {
+        std::cerr << "Cannot allocate worker revenue.\n";
+        return false;
     }
 
     // Merge local results into the final nation-name map.
@@ -573,12 +600,12 @@ bool outputResults(
                << entry.second << '\n';
     }
 
-    if (!output.good()) {
+    output.close();
+
+    if (!output) {
         std::cerr << "Error while writing result file.\n";
         return false;
     }
-
-    output.close();
 
     std::cout << "Results written to: "
               << result_path << '\n';
